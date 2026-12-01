@@ -24,11 +24,14 @@
 #include <GLES2/gl2ext.h>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
+#include <math.h>
 #include <unistd.h>
 
 #include "libavutil/error.h"
+#include "libavutil/common.h"
 #include "libavutil/frame.h"
 #include "libavutil/log.h"
+#include "libavutil/mastering_display_metadata.h"
 #include "libavutil/mem.h"
 #include "libavutil/pixfmt.h"
 
@@ -50,6 +53,14 @@ typedef struct MediaCodecGLProcessor {
     GLint tex_loc;
     GLint sampler_loc;
     GLint tonemap_loc;
+    GLint tonemap_algorithm_loc;
+    GLint tonemap_param_loc;
+    GLint tonemap_desat_loc;
+    GLint tonemap_peak_loc;
+    GLint tonemap_transfer_loc;
+    GLint tonemap_matrix_loc;
+    GLint ref_white_loc;
+    GLint gamma_loc;
     GLint trc_loc;
     GLint bt2020_loc;
 
@@ -77,12 +88,26 @@ static const char *fragment_shader =
     "varying vec2 v_texcoord;\n"
     "uniform samplerExternalOES inputImageTexture;\n"
     "uniform int u_tonemap;\n"
+    "uniform int u_tonemap_algorithm;\n"
+    "uniform float u_tonemap_param;\n"
+    "uniform float u_tonemap_desat;\n"
+    "uniform float u_tonemap_peak;\n"
+    "uniform int u_tonemap_transfer;\n"
+    "uniform int u_tonemap_matrix;\n"
+    "uniform float u_ref_white;\n"
+    "uniform float u_gamma;\n"
     "uniform int u_trc;\n"
     "uniform int u_bt2020;\n"
+    "const float FLOAT_EPS = 0.000001;\n"
+    "const float ST2084_MAX_LUMINANCE = 10000.0;\n"
     "const mat3 bt2020_to_bt709 = mat3(\n"
     "    1.660491, -0.12455047, -0.01815076,\n"
     "   -0.58764114, 1.1328999,  -0.1005789,\n"
     "   -0.07284986,-0.00834942,  1.11872966);\n"
+    "const mat3 bt709_to_bt2020 = mat3(\n"
+    "    0.6274040, 0.0690970, 0.0163916,\n"
+    "    0.3292820, 0.9195400, 0.0880132,\n"
+    "    0.0433136, 0.0113612, 0.8955950);\n"
     "vec3 pq_eotf(vec3 color) {\n"
     "    const float m1 = 0.1593017578125;\n"
     "    const float m2 = 78.84375;\n"
@@ -91,6 +116,24 @@ static const char *fragment_shader =
     "    const float c3 = 18.6875;\n"
     "    vec3 p = pow(clamp(color, 0.0, 1.0), vec3(1.0 / m2));\n"
     "    return pow(max(p - vec3(c1), vec3(0.0)) / (vec3(c2) - vec3(c3) * p), vec3(1.0 / m1));\n"
+    "}\n"
+    "float pq_oetf_1(float x) {\n"
+    "    const float m1 = 0.1593017578125;\n"
+    "    const float m2 = 78.84375;\n"
+    "    const float c1 = 0.8359375;\n"
+    "    const float c2 = 18.8515625;\n"
+    "    const float c3 = 18.6875;\n"
+    "    float xp = pow(max(x, 0.0), m1);\n"
+    "    return pow((c1 + c2 * xp) / (1.0 + c3 * xp), m2);\n"
+    "}\n"
+    "float pq_eotf_1(float x) {\n"
+    "    const float m1 = 0.1593017578125;\n"
+    "    const float m2 = 78.84375;\n"
+    "    const float c1 = 0.8359375;\n"
+    "    const float c2 = 18.8515625;\n"
+    "    const float c3 = 18.6875;\n"
+    "    float p = pow(clamp(x, 0.0, 1.0), 1.0 / m2);\n"
+    "    return pow(max(p - c1, 0.0) / max(c2 - c3 * p, FLOAT_EPS), 1.0 / m1);\n"
     "}\n"
     "vec3 hlg_eotf(vec3 color) {\n"
     "    const float a = 0.17883277;\n"
@@ -110,25 +153,96 @@ static const char *fragment_shader =
     "    const float F = 0.30;\n"
     "    return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;\n"
     "}\n"
-    "vec3 bt709_oetf(vec3 color) {\n"
-    "    const float alpha = 1.09929682680944;\n"
-    "    const float beta = 0.018053968510807;\n"
+    "float hable1(float x) {\n"
+    "    const float A = 0.15;\n"
+    "    const float B = 0.50;\n"
+    "    const float C = 0.10;\n"
+    "    const float D = 0.20;\n"
+    "    const float E = 0.02;\n"
+    "    const float F = 0.30;\n"
+    "    return ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - E / F;\n"
+    "}\n"
+    "float mobius1(float x, float j, float peak) {\n"
+    "    if (x <= j)\n"
+    "        return x;\n"
+    "    float a = -j * j * (peak - 1.0) / (j * j - 2.0 * j + peak);\n"
+    "    float b = (j * j - 2.0 * j * peak + peak) / max(peak - 1.0, FLOAT_EPS);\n"
+    "    return (b * b + 2.0 * b * j + j * j) / (b - a) * (x + a) / (x + b);\n"
+    "}\n"
+    "float bt2390_1(float s, float knee_offset, float peak) {\n"
+    "    float ref_white = u_ref_white > 0.0 ? u_ref_white : 203.0;\n"
+    "    float peak_pq = pq_oetf_1(peak * ref_white / ST2084_MAX_LUMINANCE);\n"
+    "    float scale = peak_pq > 0.0 ? 1.0 / peak_pq : 1.0;\n"
+    "    float dst_peak = 1.0;\n"
+    "    float s_pq = pq_oetf_1(s * ref_white / ST2084_MAX_LUMINANCE) * scale;\n"
+    "    float max_lum = pq_oetf_1(dst_peak * ref_white / ST2084_MAX_LUMINANCE) * scale;\n"
+    "    float ks = (1.0 + knee_offset) * max_lum - knee_offset;\n"
+    "    float tb = (s_pq - ks) / max(1.0 - ks, FLOAT_EPS);\n"
+    "    float tb2 = tb * tb;\n"
+    "    float tb3 = tb2 * tb;\n"
+    "    float pb = (2.0 * tb3 - 3.0 * tb2 + 1.0) * ks +\n"
+    "               (tb3 - 2.0 * tb2 + tb) * (1.0 - ks) +\n"
+    "               (-2.0 * tb3 + 3.0 * tb2) * max_lum;\n"
+    "    float sig = mix(pb, s_pq, 1.0 - step(ks, s_pq));\n"
+    "    return pq_eotf_1(sig * peak_pq) * ST2084_MAX_LUMINANCE / ref_white;\n"
+    "}\n"
+    "float map_sig(float sig, float peak, float param) {\n"
+    "    if (u_tonemap_algorithm == 0)\n"
+    "        return sig;\n"
+    "    if (u_tonemap_algorithm == 1)\n"
+    "        return sig * param / peak;\n"
+    "    if (u_tonemap_algorithm == 2)\n"
+    "        return sig > 0.05 ? pow(sig / peak, 1.0 / param) : sig * pow(0.05 / peak, 1.0 / param) / 0.05;\n"
+    "    if (u_tonemap_algorithm == 3)\n"
+    "        return clamp(sig * param, 0.0, 1.0);\n"
+    "    if (u_tonemap_algorithm == 4)\n"
+    "        return sig / (sig + param) * (peak + param) / peak;\n"
+    "    if (u_tonemap_algorithm == 5)\n"
+    "        return hable1(sig) / hable1(peak);\n"
+    "    if (u_tonemap_algorithm == 6)\n"
+    "        return mobius1(sig, param, peak);\n"
+    "    return bt2390_1(sig, param, peak);\n"
+    "}\n"
+    "vec3 bt1886_inv_eotf(vec3 color) {\n"
+    "    float gamma = u_gamma > 0.0 ? u_gamma : 2.4;\n"
+    "    return pow(max(color, vec3(0.0)), vec3(1.0 / max(gamma, 1.0)));\n"
+    "}\n"
+    "vec3 srgb_oetf(vec3 color) {\n"
     "    vec3 x = max(color, vec3(0.0));\n"
-    "    return mix(x * 4.5, alpha * pow(x, vec3(0.45)) - vec3(alpha - 1.0), step(vec3(beta), x));\n"
+    "    return mix(x * 12.92, 1.055 * pow(x, vec3(1.0 / 2.4)) - vec3(0.055), step(vec3(0.0031308), x));\n"
     "}\n"
     "void main() {\n"
     "    vec4 sample_color = texture2D(inputImageTexture, v_texcoord);\n"
     "    vec3 rgb = sample_color.rgb;\n"
+    "    float ref_white = u_ref_white > 0.0 ? u_ref_white : 203.0;\n"
     "    if (u_tonemap != 0) {\n"
     "        if (u_trc == 16)\n"
-    "            rgb = pq_eotf(rgb) * 100.0;\n"
+    "            rgb = pq_eotf(rgb) * (ST2084_MAX_LUMINANCE / ref_white);\n"
     "        else if (u_trc == 18)\n"
     "            rgb = hlg_eotf(rgb) * 12.0;\n"
     "        if (u_bt2020 != 0)\n"
     "            rgb = bt2020_to_bt709 * rgb;\n"
-    "        rgb = hable(max(rgb, vec3(0.0)));\n"
-    "        rgb = rgb / hable(vec3(11.2));\n"
-    "        rgb = bt709_oetf(clamp(rgb, 0.0, 1.0));\n"
+    "        rgb = max(rgb, vec3(0.0));\n"
+    "        if (u_tonemap_desat > 0.0) {\n"
+    "            float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));\n"
+    "            float overbright = max(luma - u_tonemap_desat, FLOAT_EPS) / max(luma, FLOAT_EPS);\n"
+    "            rgb = mix(rgb, vec3(luma), overbright);\n"
+    "        }\n"
+    "        float sig = max(max(rgb.r, rgb.g), max(rgb.b, FLOAT_EPS));\n"
+    "        float mapped = map_sig(sig, max(u_tonemap_peak, 1.0), u_tonemap_param);\n"
+    "        rgb *= mapped / sig;\n"
+    "        if (u_tonemap_matrix == 9)\n"
+    "            rgb = bt709_to_bt2020 * rgb;\n"
+    "        if (u_tonemap_transfer == 16)\n"
+    "            rgb = vec3(pq_oetf_1(clamp(rgb.r * ref_white / ST2084_MAX_LUMINANCE, 0.0, 1.0)),\n"
+    "                       pq_oetf_1(clamp(rgb.g * ref_white / ST2084_MAX_LUMINANCE, 0.0, 1.0)),\n"
+    "                       pq_oetf_1(clamp(rgb.b * ref_white / ST2084_MAX_LUMINANCE, 0.0, 1.0)));\n"
+    "        else if (u_tonemap_transfer == 13)\n"
+    "            rgb = srgb_oetf(clamp(rgb, 0.0, 1.0));\n"
+    "        else if (u_tonemap_transfer == 8)\n"
+    "            rgb = clamp(rgb, 0.0, 1.0);\n"
+    "        else\n"
+    "            rgb = bt1886_inv_eotf(clamp(rgb, 0.0, 1.0));\n"
     "    } else if (u_bt2020 != 0) {\n"
     "        rgb = clamp(bt2020_to_bt709 * rgb, 0.0, 1.0);\n"
     "    }\n"
@@ -217,6 +331,14 @@ static int init_gl(AVCodecContext *avctx, AVMediaCodecDeviceContext *device,
     p->tex_loc = glGetAttribLocation(p->program, "texcoord");
     p->sampler_loc = glGetUniformLocation(p->program, "inputImageTexture");
     p->tonemap_loc = glGetUniformLocation(p->program, "u_tonemap");
+    p->tonemap_algorithm_loc = glGetUniformLocation(p->program, "u_tonemap_algorithm");
+    p->tonemap_param_loc = glGetUniformLocation(p->program, "u_tonemap_param");
+    p->tonemap_desat_loc = glGetUniformLocation(p->program, "u_tonemap_desat");
+    p->tonemap_peak_loc = glGetUniformLocation(p->program, "u_tonemap_peak");
+    p->tonemap_transfer_loc = glGetUniformLocation(p->program, "u_tonemap_transfer");
+    p->tonemap_matrix_loc = glGetUniformLocation(p->program, "u_tonemap_matrix");
+    p->ref_white_loc = glGetUniformLocation(p->program, "u_ref_white");
+    p->gamma_loc = glGetUniformLocation(p->program, "u_gamma");
     p->trc_loc = glGetUniformLocation(p->program, "u_trc");
     p->bt2020_loc = glGetUniformLocation(p->program, "u_bt2020");
 
@@ -272,11 +394,32 @@ static int acquire_latest_image(AImageReader *reader, AImage **image)
     return AVERROR(EAGAIN);
 }
 
+static double determine_signal_peak(const AVFrame *frame, double sdr_white)
+{
+    const AVFrameSideData *sd;
+    double peak = 0.0;
+
+    if ((sd = av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL))) {
+        const AVContentLightMetadata *clm = (const AVContentLightMetadata *)sd->data;
+        if (clm && clm->MaxCLL > 0)
+            peak = clm->MaxCLL / sdr_white;
+    }
+
+    if (peak <= 0.0 &&
+        (sd = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA))) {
+        const AVMasteringDisplayMetadata *md = (const AVMasteringDisplayMetadata *)sd->data;
+        if (md && md->has_luminance && md->max_luminance.den > 0)
+            peak = av_q2d(md->max_luminance) / sdr_white;
+    }
+
+    return peak;
+}
+
 int ff_mediacodec_gl_process(AVCodecContext *avctx,
                              AVMediaCodecDeviceContext *device,
                              AVMediaCodecBuffer *buffer,
                              const AVFrame *frame,
-                             int tonemap)
+                             const MediaCodecGLTonemapParams *tonemap)
 {
     static const GLfloat vertices[] = {
         -1.0f, -1.0f,
@@ -337,7 +480,50 @@ int ff_mediacodec_gl_process(AVCodecContext *avctx,
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, p->texture);
     glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES, egl_image);
     glUniform1i(p->sampler_loc, 0);
-    glUniform1i(p->tonemap_loc, tonemap);
+    glUniform1i(p->tonemap_loc, tonemap->enabled);
+    glUniform1i(p->tonemap_algorithm_loc, tonemap->algorithm);
+    {
+        float effective_param;
+        double ref_white = tonemap->ref_white > 0.0 ? tonemap->ref_white : 203.0;
+        double sdr_white = tonemap->sdr_white > 0.0 ? tonemap->sdr_white : 100.0;
+        double gamma_val = tonemap->gamma > 0.0 ? tonemap->gamma : 2.4;
+        double ref_white_scale = sdr_white / ref_white;
+        double effective_peak = 0.0;
+
+        if (tonemap->peak > 0.0) {
+            effective_peak = (tonemap->peak / 10.0) * ref_white_scale;
+        } else {
+            double detected = determine_signal_peak(frame, sdr_white);
+            if (detected > 0.0)
+                effective_peak = detected * ref_white_scale;
+        }
+        if (effective_peak <= ref_white_scale)
+            effective_peak = 10.0 * ref_white_scale;
+
+        if (isfinite(tonemap->param)) {
+            if (tonemap->algorithm == 4)
+                effective_param = (float)((1.0 - tonemap->param) / tonemap->param);
+            else if (tonemap->algorithm == 7)
+                effective_param = (float)av_clipd(tonemap->param, 0.5, 2.0);
+            else
+                effective_param = (float)tonemap->param;
+        } else {
+            if (tonemap->algorithm == 2)
+                effective_param = 1.8f;
+            else if (tonemap->algorithm == 6)
+                effective_param = 0.3f;
+            else
+                effective_param = 1.0f;
+        }
+
+        glUniform1f(p->tonemap_param_loc, effective_param);
+        glUniform1f(p->tonemap_desat_loc, (float)FFMAX(tonemap->desat, 0.0));
+        glUniform1f(p->tonemap_peak_loc, (float)effective_peak);
+        glUniform1f(p->ref_white_loc, (float)ref_white);
+        glUniform1f(p->gamma_loc, (float)gamma_val);
+    }
+    glUniform1i(p->tonemap_transfer_loc, tonemap->transfer);
+    glUniform1i(p->tonemap_matrix_loc, tonemap->matrix);
     glUniform1i(p->trc_loc, frame->color_trc);
     glUniform1i(p->bt2020_loc, frame->colorspace == AVCOL_SPC_BT2020_NCL ||
                                 frame->colorspace == AVCOL_SPC_BT2020_CL);

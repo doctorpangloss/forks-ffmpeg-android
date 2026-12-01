@@ -22,6 +22,9 @@
 
 #include "config_components.h"
 
+#include <float.h>
+#include <math.h>
+
 #include "libavutil/avassert.h"
 #include "libavutil/fifo.h"
 #include "libavutil/avstring.h"
@@ -57,6 +60,24 @@ enum BitrateMode {
     BITRATE_MODE_CBR_FD = 3,
 };
 
+enum SurfaceTonemapAlgorithm {
+    SURFACE_TONEMAP_NONE     = 0,
+    SURFACE_TONEMAP_LINEAR   = 1,
+    SURFACE_TONEMAP_GAMMA    = 2,
+    SURFACE_TONEMAP_CLIP     = 3,
+    SURFACE_TONEMAP_REINHARD = 4,
+    SURFACE_TONEMAP_HABLE    = 5,
+    SURFACE_TONEMAP_MOBIUS   = 6,
+    SURFACE_TONEMAP_BT2390   = 7,
+};
+
+enum SurfaceTonemapFormat {
+    SURFACE_TONEMAP_FORMAT_SAME    = 0,
+    SURFACE_TONEMAP_FORMAT_YUV420P = 1,
+    SURFACE_TONEMAP_FORMAT_NV12    = 2,
+    SURFACE_TONEMAP_FORMAT_P010    = 3,
+};
+
 typedef struct MediaCodecAsyncOutput {
     int32_t index;
     FFAMediaCodecBufferInfo buf_info;
@@ -75,6 +96,18 @@ typedef struct MediaCodecEncContext {
     int output_width;
     int output_height;
     int surface_tonemap;
+    int surface_tonemap_algorithm;
+    int surface_tonemap_transfer;
+    int surface_tonemap_matrix;
+    int surface_tonemap_primaries;
+    int surface_tonemap_range;
+    int surface_tonemap_format;
+    double surface_tonemap_param;
+    double surface_tonemap_desat;
+    double surface_tonemap_peak;
+    double surface_tonemap_ref_white;
+    double surface_tonemap_sdr_white;
+    double surface_tonemap_gamma;
     AVMediaCodecDeviceContext *device_ctx;
 
     uint8_t *extradata;
@@ -454,10 +487,10 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
         avctx->height = s->output_height;
     }
     if (s->surface_tonemap) {
-        avctx->color_range = AVCOL_RANGE_MPEG;
-        avctx->color_primaries = AVCOL_PRI_BT709;
-        avctx->color_trc = AVCOL_TRC_BT709;
-        avctx->colorspace = AVCOL_SPC_BT709;
+        avctx->color_range = s->surface_tonemap_range;
+        avctx->color_primaries = s->surface_tonemap_primaries;
+        avctx->color_trc = s->surface_tonemap_transfer;
+        avctx->colorspace = s->surface_tonemap_matrix;
     }
 
     if (s->name)
@@ -843,9 +876,21 @@ static int mediacodec_send(AVCodecContext *avctx,
             int64_t time = av_rescale_q(frame->pts, avctx->time_base,
                                         (AVRational){ 1, 1000000000 });
             if (s->device_ctx && s->device_ctx->surface_processor_enabled) {
+                MediaCodecGLTonemapParams tm = {
+                    .enabled   = s->surface_tonemap,
+                    .algorithm = s->surface_tonemap_algorithm,
+                    .param     = s->surface_tonemap_param,
+                    .desat     = s->surface_tonemap_desat,
+                    .peak      = s->surface_tonemap_peak,
+                    .transfer  = s->surface_tonemap_transfer,
+                    .matrix    = s->surface_tonemap_matrix,
+                    .ref_white = s->surface_tonemap_ref_white,
+                    .sdr_white = s->surface_tonemap_sdr_white,
+                    .gamma     = s->surface_tonemap_gamma,
+                };
                 ret = ff_mediacodec_gl_process(avctx, s->device_ctx,
                                                (AVMediaCodecBuffer *)frame->data[3],
-                                               frame, s->surface_tonemap);
+                                               frame, &tm);
                 if (ret < 0)
                     return ret;
             } else {
@@ -1101,6 +1146,56 @@ static const FFCodecDefault mediacodec_defaults[] = {
                     OFFSET(output_height), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VE },                   \
     { "surface_tonemap", "Tone map HDR/BT.2020 MediaCodec surface input with GLES",                       \
                     OFFSET(surface_tonemap), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VE },                     \
+    { "surface_tonemap_algorithm", "MediaCodec GLES tonemap algorithm matching tonemapx",                \
+                    OFFSET(surface_tonemap_algorithm), AV_OPT_TYPE_INT, {.i64 = SURFACE_TONEMAP_BT2390}, SURFACE_TONEMAP_NONE, SURFACE_TONEMAP_BT2390, VE, .unit = "surface_tonemap_algorithm" }, \
+    { "none",     "Do not apply tone mapping",                 0, AV_OPT_TYPE_CONST, {.i64 = SURFACE_TONEMAP_NONE}, 0, 0, VE, .unit = "surface_tonemap_algorithm" }, \
+    { "linear",   "Linear tone mapping",                       0, AV_OPT_TYPE_CONST, {.i64 = SURFACE_TONEMAP_LINEAR}, 0, 0, VE, .unit = "surface_tonemap_algorithm" }, \
+    { "gamma",    "Gamma tone mapping",                        0, AV_OPT_TYPE_CONST, {.i64 = SURFACE_TONEMAP_GAMMA}, 0, 0, VE, .unit = "surface_tonemap_algorithm" }, \
+    { "clip",     "Clip tone mapping",                         0, AV_OPT_TYPE_CONST, {.i64 = SURFACE_TONEMAP_CLIP}, 0, 0, VE, .unit = "surface_tonemap_algorithm" }, \
+    { "reinhard", "Reinhard tone mapping",                     0, AV_OPT_TYPE_CONST, {.i64 = SURFACE_TONEMAP_REINHARD}, 0, 0, VE, .unit = "surface_tonemap_algorithm" }, \
+    { "hable",    "Hable tone mapping",                        0, AV_OPT_TYPE_CONST, {.i64 = SURFACE_TONEMAP_HABLE}, 0, 0, VE, .unit = "surface_tonemap_algorithm" }, \
+    { "mobius",   "Mobius tone mapping",                       0, AV_OPT_TYPE_CONST, {.i64 = SURFACE_TONEMAP_MOBIUS}, 0, 0, VE, .unit = "surface_tonemap_algorithm" }, \
+    { "bt2390",   "BT.2390 tone mapping",                      0, AV_OPT_TYPE_CONST, {.i64 = SURFACE_TONEMAP_BT2390}, 0, 0, VE, .unit = "surface_tonemap_algorithm" }, \
+    { "surface_tonemap_transfer", "MediaCodec GLES tonemap output transfer",                              \
+                    OFFSET(surface_tonemap_transfer), AV_OPT_TYPE_INT, {.i64 = AVCOL_TRC_BT709}, -1, INT_MAX, VE, .unit = "surface_tonemap_transfer" }, \
+    { "bt709",     "BT.709 / BT.1886 transfer",                0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_TRC_BT709}, 0, 0, VE, .unit = "surface_tonemap_transfer" }, \
+    { "bt1886",    "BT.1886 inverse EOTF transfer",            0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_TRC_BT709}, 0, 0, VE, .unit = "surface_tonemap_transfer" }, \
+    { "srgb",      "sRGB transfer",                            0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_TRC_IEC61966_2_1}, 0, 0, VE, .unit = "surface_tonemap_transfer" }, \
+    { "linear",    "Linear transfer",                          0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_TRC_LINEAR}, 0, 0, VE, .unit = "surface_tonemap_transfer" }, \
+    { "bt2020",    "BT.2020 transfer",                         0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_TRC_BT2020_10}, 0, 0, VE, .unit = "surface_tonemap_transfer" }, \
+    { "smpte2084", "SMPTE ST 2084 transfer",                   0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_TRC_SMPTE2084}, 0, 0, VE, .unit = "surface_tonemap_transfer" }, \
+    { "surface_tonemap_matrix", "MediaCodec GLES tonemap output matrix",                                  \
+                    OFFSET(surface_tonemap_matrix), AV_OPT_TYPE_INT, {.i64 = AVCOL_SPC_BT709}, -1, INT_MAX, VE, .unit = "surface_tonemap_matrix" }, \
+    { "bt709",     "BT.709 matrix",                            0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_SPC_BT709}, 0, 0, VE, .unit = "surface_tonemap_matrix" }, \
+    { "bt2020",    "BT.2020 non-constant luminance matrix",    0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_SPC_BT2020_NCL}, 0, 0, VE, .unit = "surface_tonemap_matrix" }, \
+    { "surface_tonemap_primaries", "MediaCodec GLES tonemap output primaries",                            \
+                    OFFSET(surface_tonemap_primaries), AV_OPT_TYPE_INT, {.i64 = AVCOL_PRI_BT709}, -1, INT_MAX, VE, .unit = "surface_tonemap_primaries" }, \
+    { "bt709",     "BT.709 primaries",                         0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_PRI_BT709}, 0, 0, VE, .unit = "surface_tonemap_primaries" }, \
+    { "bt2020",    "BT.2020 primaries",                        0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_PRI_BT2020}, 0, 0, VE, .unit = "surface_tonemap_primaries" }, \
+    { "surface_tonemap_range", "MediaCodec GLES tonemap output range",                                    \
+                    OFFSET(surface_tonemap_range), AV_OPT_TYPE_INT, {.i64 = AVCOL_RANGE_MPEG}, -1, INT_MAX, VE, .unit = "surface_tonemap_range" }, \
+    { "tv",       "Limited range",                             0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_RANGE_MPEG}, 0, 0, VE, .unit = "surface_tonemap_range" }, \
+    { "pc",       "Full range",                                0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_RANGE_JPEG}, 0, 0, VE, .unit = "surface_tonemap_range" }, \
+    { "limited",  "Limited range",                             0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_RANGE_MPEG}, 0, 0, VE, .unit = "surface_tonemap_range" }, \
+    { "full",     "Full range",                                0, AV_OPT_TYPE_CONST, {.i64 = AVCOL_RANGE_JPEG}, 0, 0, VE, .unit = "surface_tonemap_range" }, \
+    { "surface_tonemap_format", "MediaCodec GLES tonemap requested output format",                        \
+                    OFFSET(surface_tonemap_format), AV_OPT_TYPE_INT, {.i64 = SURFACE_TONEMAP_FORMAT_SAME}, 0, SURFACE_TONEMAP_FORMAT_P010, VE, .unit = "surface_tonemap_format" }, \
+    { "same",     "Keep encoder surface format",                0, AV_OPT_TYPE_CONST, {.i64 = SURFACE_TONEMAP_FORMAT_SAME}, 0, 0, VE, .unit = "surface_tonemap_format" }, \
+    { "yuv420p",  "Request 8-bit 4:2:0 output",                 0, AV_OPT_TYPE_CONST, {.i64 = SURFACE_TONEMAP_FORMAT_YUV420P}, 0, 0, VE, .unit = "surface_tonemap_format" }, \
+    { "nv12",     "Request NV12 output",                        0, AV_OPT_TYPE_CONST, {.i64 = SURFACE_TONEMAP_FORMAT_NV12}, 0, 0, VE, .unit = "surface_tonemap_format" }, \
+    { "p010",     "Request P010 output",                        0, AV_OPT_TYPE_CONST, {.i64 = SURFACE_TONEMAP_FORMAT_P010}, 0, 0, VE, .unit = "surface_tonemap_format" }, \
+    { "surface_tonemap_param", "MediaCodec GLES tonemap parameter",                                       \
+                    OFFSET(surface_tonemap_param), AV_OPT_TYPE_DOUBLE, {.dbl = NAN}, -DBL_MAX, DBL_MAX, VE }, \
+    { "surface_tonemap_desat", "MediaCodec GLES tonemap desaturation strength",                           \
+                    OFFSET(surface_tonemap_desat), AV_OPT_TYPE_DOUBLE, {.dbl = 0.0}, 0.0, DBL_MAX, VE },    \
+    { "surface_tonemap_peak", "MediaCodec GLES tonemap signal peak override",                             \
+                    OFFSET(surface_tonemap_peak), AV_OPT_TYPE_DOUBLE, {.dbl = 0.0}, 0.0, DBL_MAX, VE },     \
+    { "surface_tonemap_ref_white", "MediaCodec GLES tonemap HDR reference white in nits",                   \
+                    OFFSET(surface_tonemap_ref_white), AV_OPT_TYPE_DOUBLE, {.dbl = 203.0}, 1.0, 10000.0, VE }, \
+    { "surface_tonemap_sdr_white", "MediaCodec GLES tonemap SDR target white in nits",                      \
+                    OFFSET(surface_tonemap_sdr_white), AV_OPT_TYPE_DOUBLE, {.dbl = 100.0}, 1.0, 1000.0, VE }, \
+    { "surface_tonemap_gamma", "MediaCodec GLES tonemap BT.1886 display gamma",                             \
+                    OFFSET(surface_tonemap_gamma), AV_OPT_TYPE_DOUBLE, {.dbl = 2.4}, 1.0, 4.0, VE },        \
     { "bitrate_mode", "Bitrate control method",                                                             \
                     OFFSET(bitrate_mode), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VE, .unit = "bitrate_mode" },  \
     { "cq", "Constant quality mode",                                                                                \
