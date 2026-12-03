@@ -594,13 +594,13 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
     mediacodec_set_qp_range(avctx, format);
 
     // frame-rate and i-frame-interval are required to configure codec
-    if (avctx->framerate.num >= avctx->framerate.den && avctx->framerate.den > 0) {
-        s->fps = avctx->framerate.num / avctx->framerate.den;
+    if (avctx->framerate.num > 0 && avctx->framerate.den > 0) {
+        s->fps = FFMAX(1, (int)lrint(av_q2d(avctx->framerate)));
     } else {
         s->fps = 30;
         av_log(avctx, AV_LOG_INFO, "Use %d as the default MediaFormat frame-rate\n", s->fps);
     }
-    gop = round(avctx->gop_size / s->fps);
+    gop = (int)lrint((double)avctx->gop_size / s->fps);
     if (gop == 0) {
         gop = 1;
         av_log(avctx, AV_LOG_INFO,
